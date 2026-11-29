@@ -1,7 +1,7 @@
 import PostalMime from "postal-mime";
 import { formatPostalAddress, formatPostalAddressList } from "@/lib/email/address";
 import { parseMessageIdList } from "@/lib/email/threading";
-import { MIME_LIMITS, mimePreflightReason } from "@/lib/email/mime-preflight";
+import { MIME_LIMITS, mimePreflightCheck, type MimeLimitCode } from "@/lib/email/mime-preflight";
 import { normalizeAttachmentContent } from "@/lib/email/attachments";
 import { getLatestEmailContent, htmlToReadableText } from "@/lib/email/reply-content-utils";
 import type { AttachmentContent } from "@/lib/email/attachment-types";
@@ -27,19 +27,68 @@ export type ParsedEmail = {
 };
 
 /** Mail that can never parse within bounds; retrying it only repeats the work. */
-export class MimeLimitError extends Error {}
+export class MimeLimitError extends Error {
+	/** Which preflight limit was hit; null for limits postal-mime reports itself. */
+	readonly code: MimeLimitCode | null;
+	constructor(message: string, code: MimeLimitCode | null = null) {
+		super(message);
+		this.code = code;
+	}
+}
+
+/** True for the one limit an import may work around by storing a truncated message (`src/lib/import/truncated-message.ts`). */
+export function isTooManyTextLinesError(error: unknown): boolean {
+	return error instanceof MimeLimitError && error.code === "too_many_text_lines";
+}
 
 const POSTAL_MIME_LIMIT_CODES = new Set(["EMAXNESTINGDEPTH", "EMAXHEADERSIZE", "EMAXPARTCOUNT", "EMAXFORWARDEDADDRESSES"]);
 
 export async function parseRawMime(raw: ArrayBuffer): Promise<ParsedEmail> {
 	// Every caller (inbound, import, JMAP) gets the cheap structural check before any decode.
-	const limitReason = mimePreflightReason(raw);
-	if (limitReason) throw new MimeLimitError(limitReason);
+	const violation = mimePreflightCheck(raw);
+	if (violation) throw new MimeLimitError(violation.message, violation.code);
+	return toParsedEmail(await parseBounded(raw));
+}
+
+/**
+ * Parses only the top-level header block (subject, addresses, date, ids): no body, text or attachments.
+ * The block is capped at the preflight's 64 KiB, so the cost does not depend on the message size.
+ */
+export async function parseMimeHeaders(raw: ArrayBuffer | Uint8Array): Promise<ParsedEmail> {
+	const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+	const header = bytes.subarray(0, Math.min(findHeaderEnd(bytes), MIME_LIMITS.maxHeaderBytes));
+	// Content headers are dropped so a multipart or encoded top level is not applied to the empty body.
+	const kept: string[] = [];
+	let skipping = false;
+	for (const line of new TextDecoder("latin1").decode(header).split(/\r?\n/)) {
+		if (/^[ \t]/.test(line)) {
+			if (!skipping) kept.push(line);
+			continue;
+		}
+		skipping = /^content-(type|transfer-encoding|disposition)\s*:/i.test(line);
+		if (!skipping && line) kept.push(line);
+	}
+	const headerOnly = Uint8Array.from(`${kept.join("\r\n")}\r\n\r\n`, (char) => char.charCodeAt(0));
+	return { ...toParsedEmail(await parseBounded(headerOnly.buffer as ArrayBuffer)), text: null, html: null, attachments: [] };
+}
+
+/** Offset of the blank line ending the top-level header block (the whole input when there is none). */
+export function findHeaderEnd(bytes: Uint8Array, from = 0): number {
+	let lineStart = from;
+	while (lineStart < bytes.length) {
+		let lineEnd = bytes.indexOf(10, lineStart);
+		if (lineEnd === -1) lineEnd = bytes.length;
+		if (lineEnd === lineStart || (lineEnd === lineStart + 1 && bytes[lineStart] === 13)) return lineStart;
+		lineStart = lineEnd + 1;
+	}
+	return bytes.length;
+}
+
+async function parseBounded(raw: ArrayBuffer): Promise<Awaited<ReturnType<typeof PostalMime.parse>>> {
 	// forceRfc822Attachments keeps postal-mime from re-parsing inline message/rfc822 with fresh
 	// options, which would reset the nesting cap at every level.
-	let email: Awaited<ReturnType<typeof PostalMime.parse>>;
 	try {
-		email = await PostalMime.parse(raw, {
+		return await PostalMime.parse(raw, {
 			maxNestingDepth: MIME_LIMITS.maxNestingDepth,
 			maxHeadersSize: MIME_LIMITS.maxParsedHeaderBytes,
 			forceRfc822Attachments: true,
@@ -50,6 +99,9 @@ export async function parseRawMime(raw: ArrayBuffer): Promise<ParsedEmail> {
 		if (typeof code === "string" && POSTAL_MIME_LIMIT_CODES.has(code)) throw new MimeLimitError(`Message rejected: ${code}.`);
 		throw error;
 	}
+}
+
+function toParsedEmail(email: Awaited<ReturnType<typeof PostalMime.parse>>): ParsedEmail {
 	const date = email.date ? new Date(email.date) : null;
 	return {
 		subject: email.subject ?? null,

@@ -150,6 +150,35 @@ The Drive card warns when the chosen folder has more than 5,000 files and offers
 
 A request that gets a server error or "too many requests" (starting, sending a part, completing, planning) is tried up to five times, waiting as long as the server asks (`Retry-After`) or 1 to 8 seconds (2 to 16 for planning). If five files in a row fail to upload, the import stops with a message instead of trying the rest; choose the same files again once the cause is fixed.
 
+## Mail (Gmail Takeout, `.mbox`, `.eml`)
+
+### How one message is stored
+
+The mail importers (Takeout `.mbox` from the browser, uploaded `.eml`/`.mbox` files, IMAP) share one path, and it writes in an order that survives a request being killed half way (on Cloudflare's free plan a Worker gets 10 ms of CPU per request):
+
+1. The untouched `.eml` is stored in the bucket, under a key derived from the mailbox and the message's `Message-ID` (`imports/<sha-256>.eml`). Sending the same message again writes the same object.
+2. The message row is inserted with that key.
+3. Attachments are stored, then the sender is added to the contacts.
+
+The Takeout uploader sends at most **10 messages or 4 MiB per request** (a single larger message travels alone, up to 24 MB), so one request has little to lose. The server still accepts up to 100 messages per inline upload.
+
+### Repairing an interrupted import
+
+**Import the same file again.** A message that is already there is not imported twice (it is counted as skipped), but it is checked: when its `.eml` or some of its attachments are missing from the bucket, they are written back, attachment rows are matched by file name and size so nothing is duplicated, and the response counts the message in `repaired` as well as `skipped`. Only messages stored by an import are touched; nothing is ever deleted.
+
+To see what is missing first, an administrator can call `GET /api/admin/import-repair` (session of an admin account). It is a report only and never writes, deletes or modifies anything; there is no fix mode, the fix is the re-import above.
+
+| Parameter | Meaning |
+| --- | --- |
+| `limit` | Rows checked per request, default 200, at most 500. Each row costs one `HEAD` on the bucket. |
+| `cursor` | The `nextCursor` of the previous answer. Messages are walked first, then attachments; `null` means done. |
+
+The answer lists `orphans` (messages whose `.eml` is gone: `id`, `rawR2Key`, `date`, `from`, and the first 60 characters of `subject`) and `attachmentOrphans` (attachment rows whose file is gone). `POST` with a JSON body `{ "cursor", "limit", "dryRun" }` does the same; `dryRun` defaults to `true` and `false` is refused.
+
+### Very long messages
+
+A message with more than 120,000 lines of text (outside base64 attachments) cannot be parsed inside a Worker's 128 MB. Incoming mail of that shape is still rejected. An **import** keeps it instead: the complete `.eml` is stored as usual and stays available under *Show original*, and the message is listed with its headers (subject, sender, recipients, date) and the first 64 KiB of its text, starting with the line `[Mensagem truncada: original completo no .eml bruto]`. Attachments of such a message are not extracted; they are inside the `.eml`. Messages with too many MIME parts, too many nested messages or a header block over 64 KiB are still refused and reported in the import's error list.
+
 ## Translations
 
 The text of this screen was machine-translated into every language and needs review by native speakers. Corrections are welcome as pull requests, see [Adding a language](localization.md).

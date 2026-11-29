@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { deflateRawSync } from "node:zlib";
 
-import { mapGmailLabels, parseGmailLabels, runTakeoutImport, splitMbox } from "../src/lib/import/gmail-takeout-utils.ts";
+import { TAKEOUT_MAX_BATCH_BYTES, TAKEOUT_MAX_BATCH_MESSAGES, mapGmailLabels, parseGmailLabels, runTakeoutImport, splitMbox } from "../src/lib/import/gmail-takeout-utils.ts";
 import { listZipEntries, openZipEntry, readStreamChunks } from "../src/lib/import/zip-utils.ts";
 
 const latin1 = (text) => Buffer.from(text, "latin1");
@@ -92,6 +92,25 @@ test("import batches per destination, resolves folders once and reports progress
 	assert.equal(summary.imported, 4);
 	assert.equal(summary.ignored, 1);
 	assert.equal(summary.committed, 5);
+});
+
+test("a batch holds at most 10 messages and 4 MiB, so one request stays inside a Worker's CPU budget", async () => {
+	assert.equal(TAKEOUT_MAX_BATCH_MESSAGES, 10);
+	assert.equal(TAKEOUT_MAX_BATCH_BYTES, 4 * 1024 * 1024);
+	const sizes = [];
+	const upload = async (_destination, messages) => {
+		sizes.push(messages.length);
+		return { status: 200, data: { imported: messages.length } };
+	};
+	const small = Array.from({ length: 25 }, (_, index) => message(index + 1, "Inbox")).join("");
+	assert.equal((await runTakeoutImport(splitMbox(chunked(small)), { upload, resolveFolder: async () => "x" })).imported, 25);
+	assert.deepEqual(sizes, [10, 10, 5]);
+
+	// 1.5 MiB each: two fit in 4 MiB, a third does not. A message over the byte limit still travels alone.
+	sizes.length = 0;
+	const big = [1, 2, 3, 4, 5].map((index) => message(index, "Inbox", "x".repeat(1536 * 1024))).join("") + message(6, "Inbox", "y".repeat(5 * 1024 * 1024));
+	assert.equal((await runTakeoutImport(splitMbox(chunked(big, 256 * 1024)), { upload, resolveFolder: async () => "x" })).imported, 6);
+	assert.deepEqual(sizes, [2, 2, 1, 1]);
 });
 
 test("failing batches are split, a single bad message is skipped, startAt resumes", async () => {
