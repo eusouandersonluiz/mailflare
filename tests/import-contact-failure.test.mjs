@@ -65,7 +65,7 @@ test("a failed contact update keeps the imported message", async (t) => {
 	database.db.prepare("INSERT INTO domains (id, user_id, hostname, zone_id, created_at) VALUES ('d1', 'u1', 'example.com', 'zone', ?)").run(now);
 	database.db.prepare("INSERT INTO mailboxes (id, user_id, domain_id, local_part, created_at) VALUES ('mb1', 'u1', 'd1', 'kevin', ?)").run(now);
 	const stored = [];
-	const env = { DB: failingContacts(database), BUCKET: { put: async (key) => stored.push(key), delete: async () => undefined } };
+	const env = { DB: failingContacts(database), BUCKET: { head: async () => null, put: async (key) => stored.push(key), delete: async () => undefined } };
 	const errors = [];
 	const originalError = console.error;
 	console.error = (...args) => errors.push(args.join(" "));

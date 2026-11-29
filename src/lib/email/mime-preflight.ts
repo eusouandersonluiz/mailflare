@@ -11,7 +11,8 @@ export const MIME_LIMITS = {
 	maxNestedMessages: 20,
 	// Lines outside base64 parts: postal-mime spends memory per line there, so 262k lines of
 	// any length exhaust a 128 MB heap. Base64 attachment lines are chunked and stay cheap.
-	maxTextLines: 40_000,
+	// 120k leaves room for legitimate long text mail (tests/mime-bounds.test.mjs parses it in 128 MB).
+	maxTextLines: 120_000,
 	maxNestingDepth: 20,
 } as const;
 
@@ -43,7 +44,27 @@ function lineContainsAscii(bytes: Uint8Array, start: number, end: number, needle
 	return false;
 }
 
+export type MimeLimitCode = "header_too_large" | "too_many_parts" | "too_many_nested_messages" | "too_many_text_lines";
+
+export type MimeLimitViolation = { code: MimeLimitCode; message: string };
+
+const VIOLATIONS: Record<MimeLimitCode, MimeLimitViolation> = {
+	header_too_large: { code: "header_too_large", message: "Message rejected: header block exceeds 64 KiB." },
+	too_many_parts: { code: "too_many_parts", message: "Message rejected: too many MIME parts." },
+	too_many_nested_messages: { code: "too_many_nested_messages", message: "Message rejected: too many nested messages." },
+	too_many_text_lines: { code: "too_many_text_lines", message: "Message rejected: malformed MIME structure (too many lines)." },
+};
+
 export function mimePreflightReason(raw: ArrayBuffer | Uint8Array): string | null {
+	return mimePreflightCheck(raw)?.message ?? null;
+}
+
+/**
+ * Like `mimePreflightReason`, with a reason code. `too_many_text_lines` is the one shape that is
+ * usually a legitimate (just very long) message, so an import can keep it truncated instead of losing it;
+ * when it is reported the top-level header block is already known to fit in 64 KiB.
+ */
+export function mimePreflightCheck(raw: ArrayBuffer | Uint8Array): MimeLimitViolation | null {
 	const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
 	let boundaryLines = 0;
 	let nestedMessages = 0;
@@ -65,10 +86,10 @@ export function mimePreflightReason(raw: ArrayBuffer | Uint8Array): string | nul
 			headerEnded = true;
 			inPartHeaders = false;
 		} else if (!headerEnded && lineEnd > MIME_LIMITS.maxHeaderBytes) {
-			return "Message rejected: header block exceeds 64 KiB.";
+			return VIOLATIONS.header_too_large;
 		} else if (isBoundary) {
 			if (++boundaryLines > MIME_LIMITS.maxBoundaryLines) {
-				return "Message rejected: too many MIME parts.";
+				return VIOLATIONS.too_many_parts;
 			}
 			inPartHeaders = true;
 			partIsBase64 = false;
@@ -78,7 +99,7 @@ export function mimePreflightReason(raw: ArrayBuffer | Uint8Array): string | nul
 			// Not limited to part headers: a nested message restarts its own header block.
 			if (startsWithAscii(bytes, lineStart, contentEnd, "content-type:") && lineContainsAscii(bytes, lineStart, contentEnd, MESSAGE_RFC822)) {
 				if (++nestedMessages > MIME_LIMITS.maxNestedMessages) {
-					return "Message rejected: too many nested messages.";
+					return VIOLATIONS.too_many_nested_messages;
 				}
 			}
 			if (inPartHeaders && startsWithAscii(bytes, lineStart, contentEnd, "content-transfer-encoding:") && lineContainsAscii(bytes, lineStart, contentEnd, "base64")) {
@@ -86,7 +107,7 @@ export function mimePreflightReason(raw: ArrayBuffer | Uint8Array): string | nul
 			}
 		}
 		if (!inPartHeaders && !partIsBase64 && ++textLines > MIME_LIMITS.maxTextLines) {
-			return "Message rejected: malformed MIME structure (too many lines).";
+			return VIOLATIONS.too_many_text_lines;
 		}
 		lineStart = lineEnd + 1;
 	}

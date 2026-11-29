@@ -30,7 +30,7 @@ const flag = (sqlite, id) => sqlite.prepare("SELECT private_draft AS p FROM mess
 
 async function setup(t) {
 	const fixture = await newDatabase(t, seed);
-	fixture.env.BUCKET = { get: async () => ({ body: "x" }), put: async () => {}, delete: async () => {} };
+	fixture.env.BUCKET = { head: async () => null, get: async () => ({ body: "x" }), put: async () => {}, delete: async () => {} };
 	globalThis.pdEnv = fixture.env;
 	return fixture;
 }

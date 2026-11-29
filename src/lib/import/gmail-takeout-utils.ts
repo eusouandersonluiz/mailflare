@@ -14,8 +14,8 @@ import type {
 	TakeoutUploadResponse,
 } from "./gmail-takeout-types";
 
-export const TAKEOUT_MAX_BATCH_MESSAGES = 100;
-export const TAKEOUT_MAX_BATCH_BYTES = 20 * 1024 * 1024;
+export const TAKEOUT_MAX_BATCH_MESSAGES = 10;
+export const TAKEOUT_MAX_BATCH_BYTES = 4 * 1024 * 1024;
 const MAX_BUFFERED_BYTES = 60 * 1024 * 1024;
 /** The import endpoint caps a whole request at 25 MiB, form overhead included. */
 export const TAKEOUT_MAX_MESSAGE_BYTES = 24 * 1024 * 1024;
